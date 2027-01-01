@@ -1,5 +1,6 @@
 package h.Hchat.hooks.items.hchatextra
 
+import h.Hchat.hooks.core.MethodHook
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
@@ -26,7 +27,6 @@ import android.widget.RelativeLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.event.Events
 import h.Hchat.hooks.api.model.WeChatMessage
@@ -49,7 +49,6 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
-import java.nio.ByteBuffer
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -70,6 +69,7 @@ class HchatExtraFeature : BaseFeature() {
 
     override fun onFeatureInit(context: FeatureContext) {
         HchatExtraSettings.migrateLegacyPreferences(context.hostContext())
+        SkipWebRiskHooker.syncFromPreferences(context.hostContext())
         registerSettingsProvider(MessageDetailsSettingsProvider())
         registerSettingsProvider(GroupMemberHistorySettingsProvider())
         registerSettingsProvider(RedPacketDetailsSettingsProvider())
@@ -78,18 +78,28 @@ class HchatExtraFeature : BaseFeature() {
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = HchatExtraHooker(context, ::logError)
-        scheduleInstall()
+        scheduleInstall(context)
         subscribe(Events.DexReady::class.java) {
-            scheduleInstall()
+            scheduleInstall(context)
         }
     }
 
     override fun onFeatureDestroy(context: FeatureContext) {
+        DexInstallScheduler.cancel(SkipWebRiskHooker.SCHEDULER_KEY)
+        SkipWebRiskHooker.clearRuntimeCaches()
         hooker?.destroy()
         hooker = null
     }
 
-    private fun scheduleInstall() {
+    private fun scheduleInstall(context: FeatureContext) {
+        DexInstallScheduler.schedule(
+            SkipWebRiskHooker.SCHEDULER_KEY,
+            "跳过网页风险",
+            stage = DexInstallScheduler.Stage.BRIDGE,
+            priority = -50
+        ) {
+            SkipWebRiskHooker.installMainProcess(context, ::logError)
+        }
         DexInstallScheduler.schedule(ID, name()) {
             hooker?.install() == true
         }
@@ -110,16 +120,26 @@ private class HchatExtraHooker(
     private val context: FeatureContext,
     private val logger: (String, Throwable?) -> Unit
 ) {
-    private data class MessageDetailsBinding(
-        val root: View,
-        val nativeTimeLabel: TextView?,
-        val holder: Any,
-        val nativeMessage: Any?,
+    private class MessageDetailsBinding(
+        root: View,
+        nativeTimeLabel: TextView?,
+        holder: Any,
+        nativeMessage: Any?,
         val details: MessageDetails
-    )
+    ) {
+        private val rootRef = WeakReference(root)
+        private val nativeTimeLabelRef = nativeTimeLabel?.let(::WeakReference)
+        private val holderRef = WeakReference(holder)
+        private val nativeMessageRef = nativeMessage?.let(::WeakReference)
+
+        val root: View? get() = rootRef.get()
+        val nativeTimeLabel: TextView? get() = nativeTimeLabelRef?.get()
+        val holder: Any? get() = holderRef.get()
+        val nativeMessage: Any? get() = nativeMessageRef?.get()
+    }
 
     private data class MessageDetailsBindState(
-        val holder: Any?,
+        var holder: Any?,
         val root: View? = null,
         var message: Any? = null
     )
@@ -217,15 +237,31 @@ private class HchatExtraHooker(
     private val messageDetailsColorListeners = MessageDetailsPreDrawQueue()
     private val messageDetailsBindStates = ThreadLocal<ArrayDeque<MessageDetailsBindState>>()
     private val messageDetailsBindTokens = WeakHashMap<View, Any>()
+    private data class HideAvatarConfig(
+        val privateSelf: Boolean,
+        val privateOther: Boolean,
+        val groupSelf: Boolean,
+        val groupOther: Boolean
+    ) {
+        fun isHidden(isSelf: Boolean, isGroup: Boolean): Boolean = when {
+            isGroup && isSelf -> groupSelf
+            isGroup -> groupOther
+            isSelf -> privateSelf
+            else -> privateOther
+        }
+
+        fun needsTalkerScope(): Boolean = (privateSelf != groupSelf) || (privateOther != groupOther)
+    }
+
+    private fun readHideAvatarConfig(): HideAvatarConfig = HideAvatarConfig(
+        privateSelf = HideChatAvatarSettings.hidePrivateSelf(hideAvatarPrefs),
+        privateOther = HideChatAvatarSettings.hidePrivateOther(hideAvatarPrefs),
+        groupSelf = HideChatAvatarSettings.hideGroupSelf(hideAvatarPrefs),
+        groupOther = HideChatAvatarSettings.hideGroupOther(hideAvatarPrefs)
+    )
+
     @Volatile private var messageDetailsConfig = readMessageDetailsConfig()
-    @Volatile private var hideSelfAvatar = hideAvatarPrefs.getBoolean(
-        HideChatAvatarSettings.KEY_HIDE_SELF,
-        HideChatAvatarSettings.DEFAULT_HIDE_SELF
-    )
-    @Volatile private var hideOtherAvatar = hideAvatarPrefs.getBoolean(
-        HideChatAvatarSettings.KEY_HIDE_OTHER,
-        HideChatAvatarSettings.DEFAULT_HIDE_OTHER
-    )
+    @Volatile private var hideAvatarConfig = readHideAvatarConfig()
     private val forwardedRecordTypes = ForwardedRecordTypeLabels(
         context,
         enabled = { messageDetailsConfig.enabled && "type" in messageDetailsConfig.tokens },
@@ -233,6 +269,13 @@ private class HchatExtraHooker(
         logger = logger
     )
     private val messageDetailsPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == HchatExtraSettings.KEY_SKIP_WEB_RISK) {
+            SkipWebRiskHooker.syncCrossProcessState(
+                context.hostContext(),
+                enabled(HchatExtraSettings.KEY_SKIP_WEB_RISK, HchatExtraSettings.DEFAULT_SKIP_WEB_RISK)
+            )
+            return@OnSharedPreferenceChangeListener
+        }
         if (key in MESSAGE_DETAILS_CONFIG_KEYS) {
             messageDetailsConfig = readMessageDetailsConfig()
             forwardedRecordTypes.refresh()
@@ -243,15 +286,8 @@ private class HchatExtraHooker(
         }
     }
     private val hideAvatarPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == HideChatAvatarSettings.KEY_HIDE_SELF || key == HideChatAvatarSettings.KEY_HIDE_OTHER) {
-            hideSelfAvatar = hideAvatarPrefs.getBoolean(
-                HideChatAvatarSettings.KEY_HIDE_SELF,
-                HideChatAvatarSettings.DEFAULT_HIDE_SELF
-            )
-            hideOtherAvatar = hideAvatarPrefs.getBoolean(
-                HideChatAvatarSettings.KEY_HIDE_OTHER,
-                HideChatAvatarSettings.DEFAULT_HIDE_OTHER
-            )
+        if (key in HideChatAvatarSettings.ALL_KEYS) {
+            hideAvatarConfig = readHideAvatarConfig()
             refreshAttachedMessageDetailsLayouts()
         }
     }
@@ -390,7 +426,6 @@ private class HchatExtraHooker(
     fun install(): Boolean {
         var hooked = 0
         runCatching {
-            if (installSkipWebRisk()) hooked++
             if (installRedPacketDetails()) hooked++
             if (installGroupMemberHistory()) hooked++
         }.onFailure {
@@ -401,31 +436,6 @@ private class HchatExtraHooker(
 
     private fun enabled(key: String, def: Boolean): Boolean =
         prefs.getBoolean(key, def)
-
-    private fun installSkipWebRisk(): Boolean {
-        var hooked = false
-        val intercept = locateMethod(
-            "web_risk_intercept_enabled",
-            listOf("MicroMsg.WebViewHighRiskAdH5Interceptor", "isInterceptEnabled, expt=")
-        ) ?: return false
-        hooked = hookOnce(intercept) { param ->
-            if (enabled(HchatExtraSettings.KEY_SKIP_WEB_RISK, HchatExtraSettings.DEFAULT_SKIP_WEB_RISK)) {
-                param.result = false
-            }
-        } || hooked
-        val safe = locateMethodsInClass(
-            "web_risk_url_safe",
-            intercept.declaringClass,
-            listOf("http", "https")
-        ).firstOrNull { it.returnType == java.lang.Boolean.TYPE || it.returnType == java.lang.Boolean::class.java }
-            ?: return hooked
-        hooked = hookOnce(safe) { param ->
-            if (enabled(HchatExtraSettings.KEY_SKIP_WEB_RISK, HchatExtraSettings.DEFAULT_SKIP_WEB_RISK)) {
-                param.result = true
-            }
-        } || hooked
-        return hooked
-    }
 
     private fun installRedPacketDetails(): Boolean {
         var hooked = false
@@ -545,7 +555,7 @@ private class HchatExtraHooker(
         for (bind in binds) {
             if (!hookedMethods.add(bind)) continue
             val installed = runCatching {
-                HookRegistry.get().hook(bind, object : XC_MethodHook() {
+                HookRegistry.get().hook(bind, object : MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         // The payload method belongs to a shared base adapter. Only chat rows apply.
                         if (bind in adapterBinds && adapterClass?.isInstance(param.thisObject) != true) return
@@ -564,7 +574,10 @@ private class HchatExtraHooker(
                         val stack = messageDetailsBindStates.get()
                         val state = stack?.pollLast() ?: MessageDetailsBindState(null)
                         val outer = stack?.lastOrNull { state.root != null && it.root === state.root }
-                        if (outer != null && state.message != null) outer.message = state.message
+                        if (outer != null) {
+                            if (state.message != null) outer.message = state.message
+                            if (state.holder != null) outer.holder = state.holder
+                        }
                         if (stack?.isEmpty() == true) messageDetailsBindStates.remove()
                         if (outer != null || !messageDetailsConfig.enabled || param.hasThrowable()) return
                         runCatching {
@@ -601,10 +614,10 @@ private class HchatExtraHooker(
         return state
     }
 
-    private fun hookOnce(method: Method, block: (XC_MethodHook.MethodHookParam) -> Unit): Boolean {
+    private fun hookOnce(method: Method, block: (MethodHook.MethodHookParam) -> Unit): Boolean {
         if (!hookedMethods.add(method)) return true
         return runCatching {
-            HookRegistry.get().hook(method, object : XC_MethodHook() {
+            HookRegistry.get().hook(method, object : MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     runCatching { block(param) }.onFailure { logger("Hchat扩展Hook执行失败: ${method.name}", it) }
                 }
@@ -617,10 +630,10 @@ private class HchatExtraHooker(
         }
     }
 
-    private fun hookAfterOnce(method: Method, block: (XC_MethodHook.MethodHookParam) -> Unit): Boolean {
+    private fun hookAfterOnce(method: Method, block: (MethodHook.MethodHookParam) -> Unit): Boolean {
         if (!hookedMethods.add(method)) return true
         return runCatching {
-            HookRegistry.get().hook(method, object : XC_MethodHook() {
+            HookRegistry.get().hook(method, object : MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     runCatching { block(param) }.onFailure { logger("Hchat扩展Hook执行失败: ${method.name}", it) }
                 }
@@ -769,31 +782,6 @@ private class HchatExtraHooker(
             current = current.superclass
         }
         return false
-    }
-
-    private fun locateMethodsInClass(cacheName: String, clazz: Class<*>, strings: List<String>): List<Method> {
-        val methodCacheKey = methodCacheKey()
-        val cached = DexMethodCache.loadList(methodPrefs, methodCacheKey, context.hostClassLoader(), cacheName)
-            .filter { it.declaringClass == clazz }
-        if (cached.isNotEmpty()) return cached
-        val methods = runCatching {
-            context.dexKitBridge().findMethod(
-                FindMethod().apply {
-                    matcher(
-                        MethodMatcher().apply {
-                            declaredClass(clazz.name)
-                            usingStrings(strings)
-                        }
-                    )
-                }
-            ).mapNotNull { it.toRuntimeMethodOrNull() }
-        }.getOrElse {
-            logger("DexKit定位失败: $cacheName", it)
-            emptyList()
-        }
-        if (methods.isNotEmpty()) DexMethodCache.saveList(methodPrefs, methodCacheKey, cacheName, methods)
-        else DexMethodCache.clear(methodPrefs, methodCacheKey, cacheName)
-        return methods
     }
 
     private fun MethodData.toRuntimeMethodOrNull(): Method? {
@@ -1182,7 +1170,16 @@ private class HchatExtraHooker(
         }
         val config = messageDetailsConfig
         val position = config.position
-        val configuredAvatarHidden = configuredAvatarHidden(details.isSelf)
+        val avatarTalker = if (hideAvatarConfig.needsTalkerScope()) {
+            details.talker.ifBlank {
+                nativeMessage?.let { readMessageString(it, "getTalker", "field_talker", "talker") }.orEmpty()
+            }.ifBlank {
+                WeChatApis.chatPage()?.currentTalker().orEmpty()
+            }
+        } else {
+            details.talker
+        }
+        val configuredAvatarHidden = configuredAvatarHidden(details.isSelf, avatarTalker)
         val hiddenAvatarBelowUsesBottom =
             configuredAvatarHidden && position == HchatExtraSettings.POSITION_AVATAR_BELOW
         val resolvedAvatarAnchor = if (hiddenAvatarBelowUsesBottom) {
@@ -1279,9 +1276,10 @@ private class HchatExtraHooker(
             val binding = synchronized(messageDetailsBindings) { messageDetailsBindings[currentLabel] }
                 ?: return@observe
             if (binding.root !== currentRoot) return@observe
+            val holder = binding.holder ?: return@observe
             runCatching {
                 insertMessageDetailsLabel(
-                    currentRoot, binding.nativeTimeLabel, binding.holder, binding.details,
+                    currentRoot, binding.nativeTimeLabel, holder, binding.details,
                     preferredLabel = currentLabel, nativeMessage = binding.nativeMessage
                 )
             }.onFailure { logger("消息卡片布局恢复失败", it) }
@@ -1297,9 +1295,10 @@ private class HchatExtraHooker(
             val binding = synchronized(messageDetailsBindings) { messageDetailsBindings[currentLabel] }
                 ?: return@observe
             if (binding.root !== attached) return@observe
+            val holder = binding.holder ?: return@observe
             runCatching {
                 insertMessageDetailsLabel(
-                    attached, binding.nativeTimeLabel, binding.holder, binding.details,
+                    attached, binding.nativeTimeLabel, holder, binding.details,
                     preferredLabel = currentLabel, nativeMessage = binding.nativeMessage
                 )
             }.onFailure { logger("消息详情重新附着校验失败", it) }
@@ -1395,19 +1394,23 @@ private class HchatExtraHooker(
             label.post {
                 val currentBinding = synchronized(messageDetailsBindings) { messageDetailsBindings[label] }
                 if (currentBinding !== binding) return@post
+                val root = binding.root
                 if (!messageDetailsConfig.enabled) {
-                    messageDetailsAttachCallbacks.cancel(binding.root)
-                    messageDetailsLayoutCallbacks.cancel(binding.root)
-                    messageDetailsRetryListeners.cancel(binding.root)
+                    if (root != null) {
+                        messageDetailsAttachCallbacks.cancel(root)
+                        messageDetailsLayoutCallbacks.cancel(root)
+                        messageDetailsRetryListeners.cancel(root)
+                    }
                     removeMessageDetailsLabel(label)
                     return@post
                 }
-                if (label.parent != null && label.tag == TAG_MESSAGE_DETAILS_VIEW) {
+                val holder = binding.holder ?: return@post
+                if (root != null && label.parent != null && label.tag == TAG_MESSAGE_DETAILS_VIEW) {
                     val details = binding.nativeMessage?.let { messageDetails(it) } ?: binding.details
                     insertMessageDetailsLabel(
-                        binding.root,
+                        root,
                         binding.nativeTimeLabel,
-                        binding.holder,
+                        holder,
                         details,
                         preferredLabel = label,
                         nativeMessage = binding.nativeMessage
@@ -2186,21 +2189,12 @@ private class HchatExtraHooker(
 
     private fun adapterItem(adapter: Any, position: Int): Any? {
         if (position < 0) return null
-        itemMethodCache[adapter.javaClass]?.let { return KavaReflector.invoke(it, adapter, position) }
-        var current: Class<*>? = adapter.javaClass
-        while (current != null && current != Any::class.java) {
-            val method = KavaReflector.declaredMethods(current).firstOrNull {
-                it.parameterTypes.size == 1 &&
-                    (it.parameterTypes[0] == Integer.TYPE || it.parameterTypes[0] == Int::class.java) &&
-                    (it.name == "J0" || it.name == "getItem" || it.name == "get")
-            }
-            if (method != null) {
-                itemMethodCache[adapter.javaClass] = method
-                KavaReflector.invoke(method, adapter, position)?.let { return it }
-            }
-            current = current.superclass
-        }
-        return adapterListItem(adapter, position)
+        // 8.0.49 至 8.0.81 都提供 getItem(int)。8.0.77 的 J0(int) 会修改时间状态并返回 void。
+        val method = itemMethodCache[adapter.javaClass] ?: KavaReflector.findMethod(
+            adapter.javaClass, "getItem", Integer.TYPE
+        )?.takeIf { !it.returnType.isPrimitive && !Modifier.isStatic(it.modifiers) }
+            ?.also { itemMethodCache[adapter.javaClass] = it }
+        return KavaReflector.invoke(method, adapter, position) ?: adapterListItem(adapter, position)
     }
 
     private fun adapterListItem(adapter: Any, position: Int): Any? {
@@ -2408,14 +2402,17 @@ private class HchatExtraHooker(
         } else {
             ""
         }
-        val talker = if (includeContent || "talker" in tokens) {
+        val talker = if (includeContent || "talker" in tokens || hideAvatarConfig.needsTalkerScope()) {
             readMessageString(message, "getTalker", "field_talker", "talker")
         } else {
             ""
         }
         val msgSource = if (needsAtUsers) {
             readMessageString(message, "getMsgSource", "field_msgSource", "msgSource")
-                .ifBlank { readMessageSourceFromLvBuffer(message) }
+                .ifBlank {
+                    val buffer = readMessageValue(message, "getLvBuffer", "field_lvbuffer", "lvbuffer")
+                    WeChatMessage.msgSourceFromLvBuffer(buffer as? ByteArray)
+                }
         } else {
             ""
         }
@@ -3005,35 +3002,8 @@ private class HchatExtraHooker(
         }
     }
 
-    private fun readMessageSourceFromLvBuffer(message: Any): String {
-        val buffer = readMessageValue(message, "getLvBuffer", "field_lvbuffer", "lvbuffer") as? ByteArray
-            ?: return ""
-        if (buffer.size < 9 || buffer.first() != '{'.code.toByte() || buffer.last() != '}'.code.toByte()) {
-            return ""
-        }
-        return runCatching {
-            val bytes = ByteBuffer.wrap(buffer).apply { position(1) }
-            val firstLength = readLvBufferLength(bytes) ?: return@runCatching ""
-            if (bytes.remaining() < firstLength) return@runCatching ""
-            bytes.position(bytes.position() + firstLength)
-            if (bytes.remaining() < 4) return@runCatching ""
-            bytes.position(bytes.position() + 4)
-            val sourceLength = readLvBufferLength(bytes) ?: return@runCatching ""
-            if (sourceLength == 0 || bytes.remaining() < sourceLength) return@runCatching ""
-            val sourceBytes = ByteArray(sourceLength)
-            bytes.get(sourceBytes)
-            sourceBytes.toString(Charsets.UTF_8)
-        }.getOrDefault("")
-    }
-
-    private fun readLvBufferLength(buffer: ByteBuffer): Int? {
-        if (buffer.remaining() < 2) return null
-        val length = buffer.short.toInt() and 0xffff
-        return length.takeIf { it <= LV_BUFFER_STRING_MAX_LENGTH }
-    }
-
-    private fun configuredAvatarHidden(isSelf: Boolean): Boolean {
-        return if (isSelf) hideSelfAvatar else hideOtherAvatar
+    private fun configuredAvatarHidden(isSelf: Boolean, talker: String?): Boolean {
+        return hideAvatarConfig.isHidden(isSelf, HideChatAvatarSettings.isGroupTalker(talker))
     }
 
     private fun messageRowRoot(view: View): View {
@@ -3123,7 +3093,17 @@ private class HchatExtraHooker(
             val layoutView = directChildOf(labelParent, content) ?: return@let
             return BottomDetailsAnchor(labelParent, layoutView, content)
         }
-        return null
+        // 各类气泡共用此布局。首次测量前按 timeTV 的相对位置取正文，跳过同级选择框和遮罩。
+        if (labelParent !is RelativeLayout || label.id == View.NO_ID) return null
+        var branch: ViewGroup? = null
+        for (index in 0 until labelParent.childCount) {
+            val child = labelParent.getChildAt(index) as? ViewGroup ?: continue
+            val params = child.layoutParams as? RelativeLayout.LayoutParams ?: continue
+            if (child.visibility != View.VISIBLE || params.getRule(RelativeLayout.BELOW) != label.id) continue
+            if (branch != null) return null
+            branch = child
+        }
+        return branch?.let { BottomDetailsAnchor(labelParent, it, it) }
     }
 
     private fun holderMainContentView(holder: Any, parent: ViewGroup): View? {
@@ -3705,7 +3685,6 @@ private class HchatExtraHooker(
     companion object {
         private const val PREF_GROUP_MEMBER_HISTORY = "hchat_group_member_history"
         private const val TAG_MESSAGE_DETAILS_VIEW = "hchat_message_details_view"
-        private const val LV_BUFFER_STRING_MAX_LENGTH = 3072
         private val MESSAGE_DETAILS_TOKEN_PATTERN = Regex("\\$\\{([A-Za-z][A-Za-z0-9]*)\\}|\\$([A-Za-z][A-Za-z0-9]*)")
         private val AT_USER_LIST_PATTERN = Regex(
             "<atuserlist><!\\[CDATA\\[(.*?)]]></atuserlist>|<atuserlist>(.*?)</atuserlist>",

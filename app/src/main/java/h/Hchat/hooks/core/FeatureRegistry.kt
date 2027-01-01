@@ -21,6 +21,7 @@ import h.Hchat.hooks.items.editmsg.EditMessageFeature
 import h.Hchat.hooks.items.emojilimit.EmojiCollectionLimitFeature
 import h.Hchat.hooks.items.emojisave.EmojiSaveFeature
 import h.Hchat.hooks.items.fakelocation.FakeLocationFeature
+import h.Hchat.hooks.items.fakeloginversion.FakeLoginVersionFeature
 import h.Hchat.hooks.items.fakescancamera.FakeScanCameraFeature
 import h.Hchat.hooks.items.fakevoiceduration.FakeVoiceDurationFeature
 import h.Hchat.hooks.items.floatingshortcut.FloatingShortcutFeature
@@ -29,6 +30,7 @@ import h.Hchat.hooks.items.gameemoji.GameEmojiFeature
 import h.Hchat.hooks.items.groupleave.GroupLeaveMonitorFeature
 import h.Hchat.hooks.items.grouplabel.GroupChatLabelFeature
 import h.Hchat.hooks.items.grouplabel.QuickGroupChatLabelFeature
+import h.Hchat.hooks.items.groupmanage.GroupManagementFeature
 import h.Hchat.hooks.items.grouprename.GroupRenameMonitorFeature
 import h.Hchat.hooks.items.hideavatar.HideChatAvatarFeature
 import h.Hchat.hooks.items.hidemenu.HideChatMenuFeature
@@ -75,7 +77,7 @@ import h.Hchat.hooks.items.quoteclear.QuoteDeleteClearFeature
 import h.Hchat.hooks.items.quickcontactedit.QuickContactEditFeature
 import h.Hchat.hooks.items.quickmoments.QuickMomentsFeature
 import h.Hchat.hooks.items.quickread.QuickMarkReadFeature
-import h.Hchat.hooks.items.quickterminate.QuickTerminateFeature
+import h.Hchat.hooks.items.quickrestart.QuickRestartFeature
 import h.Hchat.hooks.items.floatingchatfooter.FloatingChatFooterFeature
 import h.Hchat.hooks.items.floatingchattopbar.FloatingChatTopBarFeature
 import h.Hchat.hooks.items.quicktoolbar.QuickToolbarFeature
@@ -97,6 +99,7 @@ import h.Hchat.hooks.items.typingreport.TypingReportBlockFeature
 import h.Hchat.hooks.items.voiceforward.VoiceForwardFeature
 import h.Hchat.hooks.items.hchatextra.HchatExtraFeature
 import h.Hchat.hooks.items.voicepreview.VoicePreviewFeature
+import h.Hchat.hooks.items.voicepanel.VoicePanelFeature
 import h.Hchat.hooks.items.zombiecheck.ZombieCheckFeature
 
 /**
@@ -129,8 +132,9 @@ object FeatureRegistry {
             .register(QuickGroupChatLabelFeature())
             .register(QuickMomentsFeature())
             .register(QuickMarkReadFeature())
-            .register(QuickTerminateFeature())
+            .register(QuickRestartFeature())
             .register(AutoReplyFeature())
+            .register(GroupManagementFeature())
             .register(AutoMessageForwardFeature())
             .register(ConversationGroupFeature())
             .register(ConversationTabsFeature())
@@ -169,6 +173,7 @@ object FeatureRegistry {
             .register(FakeLocationFeature())
             .register(GameEmojiFeature())
             .register(FakeMiniProgramBaseLibFeature())
+            .register(FakeLoginVersionFeature())
             .register(SkipMiniProgramVideoAdsFeature())
             .register(SkipGlobalMiniProgramSplashAdsFeature())
             .register(QQMusicOrderFeature())
@@ -192,6 +197,7 @@ object FeatureRegistry {
             .register(EmojiSaveFeature())
             .register(EmojiCollectionLimitFeature())
             .register(VoicePreviewFeature())
+            .register(VoicePanelFeature())
             .register(VoiceForwardFeature())
             .register(SelectedMessagesFeature())
             .register(MessageForwardFeature())
